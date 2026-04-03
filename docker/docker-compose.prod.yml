@@ -1,0 +1,209 @@
+x-langfuse-env: &langfuse-env
+  DATABASE_URL: postgresql://postgres:postgres@langfuse-db:5432/langfuse
+  NEXTAUTH_SECRET: "1Gq52P9iUaDMR0ud7CPfhixZ8RkhmcWioiP8gLVMvOU="
+  SALT: "a1b2c3d4e5f6a1b2c3d4e5f6"
+  ENCRYPTION_KEY: "18b14079a8b95b9272c68e386fd07a5335c9e6b2ce7d391e6f35f05c4ddbfc51"
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:clickhouse@langfuse-clickhouse:9000
+  CLICKHOUSE_URL: http://langfuse-clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: langfuse-redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: myredissecret
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://langfuse-minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+
+x-langfuse-init: &langfuse-init
+  LANGFUSE_MEDIA_UPLOAD_ENABLED: "false"
+  LANGFUSE_INIT_ORG_ID: "rn-org"
+  LANGFUSE_INIT_ORG_NAME: "rn"
+  LANGFUSE_INIT_PROJECT_ID: "rn-prod"
+  LANGFUSE_INIT_PROJECT_NAME: "rn-prod"
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: "pk-lf-rn-prod-key"
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: "sk-lf-rn-prod-key"
+  LANGFUSE_INIT_USER_EMAIL: "admin@rn.local"
+  LANGFUSE_INIT_USER_NAME: "admin"
+  LANGFUSE_INIT_USER_PASSWORD: "admin1234"
+
+services:
+  # ============================================
+  # rn application
+  # ============================================
+  rn-app:
+    image: ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}
+    environment:
+      VIRTUAL_HOST: ${WEB_VIRTUAL_HOST}
+      LLM_API_BASE: ${LLM_API_BASE:-https://polza.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_URL: http://${LANGFUSE_VIRTUAL_HOST}
+      LANGFUSE_PUBLIC_KEY: pk-lf-rn-prod-key
+      LANGFUSE_SECRET_KEY: sk-lf-rn-prod-key
+    volumes:
+      - rn_data:/app/data
+      - rn_ocr_cache:/app/ocr_cache
+      - rn_tu_cache:/app/tu_cache
+      - rn_output:/app/output
+      - rn_requirements:/app/requirements
+      - rn_passports:/app/passports
+    depends_on:
+      langfuse:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - internal
+      - db_custom
+
+  # ============================================
+  # Langfuse stack
+  # ============================================
+  langfuse-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: langfuse
+    volumes:
+      - langfuse_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  langfuse-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --requirepass myredissecret
+    volumes:
+      - langfuse_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "myredissecret", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  langfuse-clickhouse:
+    image: clickhouse/clickhouse-server:24
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - langfuse_ch_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "clickhouse", "--password", "clickhouse", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  langfuse-minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    volumes:
+      - langfuse_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  langfuse-minio-init:
+    image: minio/mc:latest
+    depends_on:
+      langfuse-minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set myminio http://langfuse-minio:9000 minio miniosecret;
+      mc mb myminio/langfuse --ignore-existing;
+      exit 0;
+      "
+    networks:
+      - internal
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    restart: unless-stopped
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+      langfuse-redis:
+        condition: service_healthy
+      langfuse-clickhouse:
+        condition: service_healthy
+      langfuse-minio:
+        condition: service_healthy
+    environment:
+      <<: [*langfuse-env, *langfuse-init]
+    networks:
+      - internal
+
+  langfuse:
+    image: langfuse/langfuse:3
+    restart: unless-stopped
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+      langfuse-redis:
+        condition: service_healthy
+      langfuse-clickhouse:
+        condition: service_healthy
+      langfuse-minio:
+        condition: service_healthy
+      langfuse-worker:
+        condition: service_started
+    environment:
+      <<: [*langfuse-env, *langfuse-init]
+      HOSTNAME: "0.0.0.0"
+      VIRTUAL_HOST: ${LANGFUSE_VIRTUAL_HOST}
+      VIRTUAL_PORT: "3000"
+      NEXTAUTH_URL: http://${LANGFUSE_VIRTUAL_HOST}
+    healthcheck:
+      disable: true
+    networks:
+      - internal
+      - db_custom
+
+volumes:
+  rn_data:
+  rn_ocr_cache:
+  rn_tu_cache:
+  rn_output:
+  rn_requirements:
+  rn_passports:
+  langfuse_pg_data:
+  langfuse_redis_data:
+  langfuse_ch_data:
+  langfuse_minio_data:
+
+networks:
+  internal:
+    driver: bridge
+  db_custom:
+    external: true

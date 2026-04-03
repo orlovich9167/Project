@@ -1,0 +1,131 @@
+stages:
+  - build
+  - push
+  - deploy
+
+# ============================================
+# Templates
+# ============================================
+
+.build_template: &build_template
+  stage: build
+  tags:
+    - docker_build
+  before_script:
+    - export IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+  script:
+    - docker build -t $IMAGE -f docker/Dockerfile .
+
+.push_template: &push_template
+  stage: push
+  tags:
+    - docker_build
+  before_script:
+    - export IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+  script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+    - docker push $IMAGE
+
+.deploy_template: &deploy_template
+  stage: deploy
+  tags:
+    - deploy-shell
+  before_script:
+    - export IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+
+    - if [ "$CONTAINER_NAME" = "" ];
+      then export CONTAINER_NAME="${CI_PROJECT_NAME}-${CI_COMMIT_REF_SLUG}";
+      fi
+
+    - if [ "$WEB_VIRTUAL_HOST" = "" ];
+      then export WEB_VIRTUAL_HOST="${CI_COMMIT_REF_SLUG}.${BASE_DOMAIN}";
+      fi
+
+    - if [ "$LANGFUSE_VIRTUAL_HOST" = "" ];
+      then export LANGFUSE_VIRTUAL_HOST="langfuse-${CI_COMMIT_REF_SLUG}.${BASE_DOMAIN}";
+      fi
+
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+    - docker pull $IMAGE
+
+  script:
+    - export LLM_API_BASE=${LLM_API_BASE:-https://polza.ai/api/v1}
+    - export LLM_API_KEY=$LLM_API_KEY
+    - export CI_REGISTRY_IMAGE=$CI_REGISTRY_IMAGE
+    - export CI_COMMIT_SHA=$CI_COMMIT_SHA
+    - export WEB_VIRTUAL_HOST=$WEB_VIRTUAL_HOST
+    - export LANGFUSE_VIRTUAL_HOST=$LANGFUSE_VIRTUAL_HOST
+
+    - docker compose -f docker/docker-compose.prod.yml -p $CONTAINER_NAME up -d
+
+    - |
+      for i in $(seq 1 60); do
+        if docker compose -f docker/docker-compose.prod.yml -p $CONTAINER_NAME exec -T rn-app curl -sf http://localhost:8000/api/health > /dev/null 2>&1; then
+          echo "rn-app is healthy"
+          break
+        fi
+        echo "Waiting for rn-app... ($i/60)"
+        sleep 2
+      done
+
+    - echo "App deployed to http://$WEB_VIRTUAL_HOST"
+    - echo "Langfuse deployed to http://$LANGFUSE_VIRTUAL_HOST"
+
+# ============================================
+# Jobs
+# ============================================
+
+build:
+  <<: *build_template
+  only:
+    - /^release-.*$/
+    - main
+
+push:
+  <<: *push_template
+  only:
+    - /^release-.*$/
+    - main
+  needs:
+    - build
+
+deploy-release:
+  <<: *deploy_template
+  only:
+    - /^release-.*$/
+  needs:
+    - push
+  environment:
+    name: release/$CI_COMMIT_REF_SLUG
+    url: http://${CI_COMMIT_REF_SLUG}.${BASE_DOMAIN}
+    on_stop: stop-release
+
+stop-release:
+  stage: deploy
+  tags:
+    - deploy-shell
+  variables:
+    CONTAINER_NAME: "${CI_PROJECT_NAME}-${CI_COMMIT_REF_SLUG}"
+  script:
+    - docker compose -f docker/docker-compose.prod.yml -p $CONTAINER_NAME down --remove-orphans || true
+  when: manual
+  only:
+    - /^release-.*$/
+  environment:
+    name: release/$CI_COMMIT_REF_SLUG
+    action: stop
+
+deploy-prod:
+  <<: *deploy_template
+  variables:
+    WEB_VIRTUAL_HOST: "rn.${BASE_DOMAIN}"
+    LANGFUSE_VIRTUAL_HOST: "langfuse-rn.${BASE_DOMAIN}"
+    CONTAINER_NAME: "${CI_PROJECT_NAME}-prod"
+  only:
+    - main
+  when: manual
+  needs:
+    - push
+  environment:
+    name: production
+    url: http://rn.${BASE_DOMAIN}

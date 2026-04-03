@@ -1,0 +1,57 @@
+llm:
+  api_base: "${LLM_API_BASE:-https://polza.ai/api/v1}"
+  api_key: "${LLM_API_KEY}"
+  default_max_retries: 2
+  default_timeout: 600
+
+models:
+  # Основная модель для извлечения характеристик из текста PDF
+  extraction_primary:
+    model: "openai/gpt-4.1-mini"
+    temperature: 0
+  # Запасная модель извлечения при низкой уверенности или ошибке основной модели
+  extraction_fallback:
+    model: "openai/gpt-5.4-mini"
+  # Проверка корректности извлечённых значений по исходному документу
+  verification:
+    model: "openai/gpt-4.1-mini"
+    temperature: 0
+  # LLM-судья для числовых и точных сравнений (конвертация единиц и т.д.)
+  judge_numeric:
+    model: "openai/gpt-4.1-mini"
+    temperature: 0
+  # LLM-судья для семантических сравнений (описания, материалы и т.д.)
+  judge_semantic:
+    model: "openai/gpt-5.4-mini"
+  # Vision OCR: распознавание текста со сканированных/смешанных страниц PDF
+  ocr_vision:
+    model: "openai/gpt-5.4-mini"
+
+  # Сегментация документа: разметка на смысловые секции
+  tu_segmentation:
+    model: "openai/gpt-5.4-mini"
+  # Черновое извлечение требований из чанков ТУ
+  tu_draft_extraction:
+    model: "openai/gpt-4.1-mini"
+    temperature: 0
+  # LLM-дедупликация семантических дублей
+  tu_dedup:
+    model: "openai/gpt-5.4-mini"
+  # Ревью и коррекция извлечённых требований
+  tu_review:
+    model: "openai/gpt-5.4-mini"
+  # Верификация полноты и корректности итогового JSON
+  tu_verification:
+    model: "openai/gpt-4.1-mini"
+    temperature: 0
+
+langfuse:
+  host: "${LANGFUSE_HOST:-http://localhost:3000}"
+  public_key: "${LANGFUSE_PUBLIC_KEY}"
+  secret_key: "${LANGFUSE_SECRET_KEY}"
+
+pipeline:
+  # Максимальный размер чанка (символов) при постраничной обработке документа.
+  # Страницы группируются в чанки в пределах этого лимита, каждый чанк —
+  # отдельный LLM-вызов.
+  chunk_max_chars: 50000
